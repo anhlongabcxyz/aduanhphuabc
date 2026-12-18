@@ -1,0 +1,666 @@
+--[[
+    FPS CLIENT TOOL - RED ESP / AIM / CAMERA
+    Dành cho kiểm thử trong trải nghiệm Roblox do bạn sở hữu.
+    Chạy phía client. Một số executor có thể không hỗ trợ Drawing/CoreGui;
+    script tự fallback sang Highlight và PlayerGui.
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local TweenService = game:GetService("TweenService")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+local CFG = {
+    Enabled = false,
+    ESP = true,
+    Aim = false,
+    TeamCheck = true,
+    NPCScan = true,
+    ShowNames = true,
+    ShowDistance = true,
+    ThroughWalls = true,
+    TargetPart = "Head",
+    FOV = 180,
+    Smooth = 0.24,
+    BulletSpeed = 0, -- 0 = tắt dự đoán vận tốc
+    MaxDistance = 1400,
+    ScanInterval = 0.4,
+    CameraMode = "Freepan", -- Freepan / Bind / Hard
+    Language = "VI",
+    UIVisible = true,
+    ESPTransparency = 0.72,
+    FOVCircle = true,
+}
+
+local RED = Color3.fromRGB(255, 55, 65)
+local WHITE = Color3.fromRGB(245, 245, 250)
+local DARK = Color3.fromRGB(20, 23, 31)
+local PANEL = Color3.fromRGB(29, 33, 44)
+local BUTTON = Color3.fromRGB(43, 49, 64)
+local GREEN = Color3.fromRGB(34, 145, 91)
+local BLUE = Color3.fromRGB(48, 105, 170)
+
+local stopped = false
+local menuOpen = true
+local connections = {}
+local tracked = {}
+local targets = {}
+local lastScan = 0
+local savedCameraType
+local panYaw, panPitch = 0, 0
+local activeTouch, lastTouchPosition
+local gui, panel, uiScale
+local drawingAvailable = type(Drawing) == "table" and type(Drawing.new) == "function"
+
+local function connect(signal, callback)
+    local c = signal:Connect(callback)
+    table.insert(connections, c)
+    return c
+end
+
+local function safeDestroy(obj)
+    if obj then pcall(function() obj:Destroy() end) end
+end
+
+local function getGuiParent()
+    local ok, core = pcall(function() return game:GetService("CoreGui") end)
+    if ok and core then
+        local test = pcall(function()
+            local f = Instance.new("Folder")
+            f.Parent = core
+            f:Destroy()
+        end)
+        if test then return core end
+    end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function currentCamera()
+    Camera = Workspace.CurrentCamera
+    return Camera
+end
+
+local function restoreCamera()
+    pcall(function() RunService:UnbindFromRenderStep("FPS_CLIENT_AIM") end)
+    local cam = currentCamera()
+    if cam and savedCameraType then
+        cam.CameraType = savedCameraType
+        savedCameraType = nil
+    end
+end
+
+local function clearVisual(model)
+    local data = tracked[model]
+    if not data then return end
+    if data.highlight then safeDestroy(data.highlight) end
+    if data.line then pcall(function() data.line:Remove() end) end
+    if data.label then pcall(function() data.label:Remove() end) end
+    tracked[model] = nil
+end
+
+local function clearAllVisuals()
+    for model in pairs(tracked) do clearVisual(model) end
+end
+
+local function makeVisual(model)
+    if tracked[model] then return tracked[model] end
+    local data = {}
+
+    local ok, highlight = pcall(function()
+        local h = Instance.new("Highlight")
+        h.Name = "ClientRedESP"
+        h.Adornee = model
+        h.DepthMode = CFG.ThroughWalls and Enum.HighlightDepthMode.AlwaysOnTop or Enum.HighlightDepthMode.Occluded
+        h.FillColor = RED
+        h.OutlineColor = RED
+        h.FillTransparency = CFG.ESPTransparency
+        h.OutlineTransparency = 0
+        h.Parent = getGuiParent()
+        return h
+    end)
+    if ok then data.highlight = highlight end
+
+    if drawingAvailable then
+        local okLine, line = pcall(function()
+            local d = Drawing.new("Line")
+            d.Thickness = 1.5
+            d.Transparency = 0.9
+            d.Color = RED
+            d.Visible = false
+            return d
+        end)
+        if okLine then data.line = line end
+
+        local okText, label = pcall(function()
+            local d = Drawing.new("Text")
+            d.Size = 13
+            d.Center = true
+            d.Outline = true
+            d.Color = WHITE
+            d.Visible = false
+            return d
+        end)
+        if okText then data.label = label end
+    end
+
+    tracked[model] = data
+    return data
+end
+
+local function getTargetPart(model)
+    if not model then return nil end
+    local preferred = model:FindFirstChild(CFG.TargetPart)
+    if preferred and preferred:IsA("BasePart") then return preferred end
+    for _, name in ipairs({"Head", "HumanoidRootPart", "UpperTorso", "Torso"}) do
+        local part = model:FindFirstChild(name)
+        if part and part:IsA("BasePart") then return part end
+    end
+    return nil
+end
+
+local function isAlive(model)
+    local hum = model and model:FindFirstChildOfClass("Humanoid")
+    return hum and hum.Health > 0, hum
+end
+
+local function isEnemy(player)
+    if not CFG.TeamCheck then return true end
+    if not LocalPlayer.Team or not player.Team then return true end
+    return player.Team ~= LocalPlayer.Team
+end
+
+local function scanTargets()
+    table.clear(targets)
+    local seen = {}
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local character = player.Character
+            local alive, hum = isAlive(character)
+            local part = alive and getTargetPart(character)
+            if character and character.Parent and part then
+                seen[character] = true
+                if CFG.ESP then makeVisual(character) end
+                if isEnemy(player) then
+                    table.insert(targets, {model = character, part = part, humanoid = hum, player = player})
+                end
+            end
+        end
+    end
+
+    if CFG.NPCScan then
+        for _, model in ipairs(Workspace:GetChildren()) do
+            if model:IsA("Model") and model ~= LocalPlayer.Character and not Players:GetPlayerFromCharacter(model) then
+                local alive, hum = isAlive(model)
+                local part = alive and getTargetPart(model)
+                if part then
+                    seen[model] = true
+                    if CFG.ESP then makeVisual(model) end
+                    table.insert(targets, {model = model, part = part, humanoid = hum})
+                end
+            end
+        end
+    end
+
+    for model in pairs(tracked) do
+        if not seen[model] or not CFG.ESP then clearVisual(model) end
+    end
+end
+
+local function updateVisuals()
+    local cam = currentCamera()
+    if not cam then return end
+    local viewport = cam.ViewportSize
+    local origin = Vector2.new(viewport.X * 0.5, viewport.Y)
+
+    for model, data in pairs(tracked) do
+        local alive, hum = isAlive(model)
+        local root = model and (model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head"))
+        local show = CFG.ESP and not stopped and model.Parent and alive and root
+
+        if data.highlight then
+            data.highlight.Enabled = show and true or false
+            data.highlight.DepthMode = CFG.ThroughWalls and Enum.HighlightDepthMode.AlwaysOnTop or Enum.HighlightDepthMode.Occluded
+            data.highlight.FillColor = RED
+            data.highlight.OutlineColor = RED
+            data.highlight.FillTransparency = CFG.ESPTransparency
+        end
+
+        if show then
+            local distance = (root.Position - cam.CFrame.Position).Magnitude
+            local screen, onScreen = cam:WorldToViewportPoint(root.Position + Vector3.new(0, 1.8, 0))
+            local visible = onScreen and screen.Z > 0 and distance <= CFG.MaxDistance
+
+            if data.line then
+                data.line.From = origin
+                data.line.To = Vector2.new(screen.X, screen.Y)
+                data.line.Color = RED
+                data.line.Visible = visible
+            end
+
+            if data.label then
+                local pieces = {}
+                if CFG.ShowNames then table.insert(pieces, model.Name) end
+                if CFG.ShowDistance then table.insert(pieces, string.format("[%dm]", math.floor(distance))) end
+                data.label.Text = table.concat(pieces, " ")
+                data.label.Position = Vector2.new(screen.X, screen.Y - 16)
+                data.label.Visible = visible and #pieces > 0
+            end
+        else
+            if data.line then data.line.Visible = false end
+            if data.label then data.label.Visible = false end
+        end
+    end
+end
+
+local function chooseTarget()
+    local cam = currentCamera()
+    if not cam then return nil end
+    local center = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+    local best, bestScore = nil, math.huge
+
+    for i = #targets, 1, -1 do
+        local item = targets[i]
+        local part, model, hum = item.part, item.model, item.humanoid
+        if not part or not part.Parent or not model.Parent or not hum or hum.Health <= 0 then
+            table.remove(targets, i)
+        else
+            local distance = (part.Position - cam.CFrame.Position).Magnitude
+            if distance <= CFG.MaxDistance then
+                local screen, onScreen = cam:WorldToViewportPoint(part.Position)
+                if onScreen and screen.Z > 0 then
+                    local delta = (Vector2.new(screen.X, screen.Y) - center).Magnitude
+                    if delta <= CFG.FOV then
+                        local score = delta + distance * 0.08
+                        if score < bestScore then
+                            best, bestScore = part, score
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function applyAim(dt)
+    if stopped or not CFG.Aim then return end
+    local cam = currentCamera()
+    if not cam then return end
+    local target = chooseTarget()
+    if not target then return end
+
+    local origin = cam.CFrame.Position
+    local aimPosition = target.Position
+    if CFG.BulletSpeed > 0 then
+        local distance = (target.Position - origin).Magnitude
+        aimPosition = aimPosition + target.AssemblyLinearVelocity * (distance / CFG.BulletSpeed)
+    end
+    local goal = CFrame.lookAt(origin, aimPosition)
+    local alpha = math.clamp(CFG.Smooth, 0.03, 1)
+
+    if CFG.CameraMode == "Hard" then
+        if not savedCameraType then savedCameraType = cam.CameraType end
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = cam.CFrame:Lerp(goal, alpha)
+    else
+        local blended = cam.CFrame:Lerp(goal, alpha)
+        if CFG.CameraMode == "Freepan" then
+            local _, yaw, pitch = blended:ToEulerAnglesYXZ()
+            yaw = yaw + panYaw
+            pitch = math.clamp(pitch + panPitch, math.rad(-80), math.rad(80))
+            panYaw = panYaw * math.max(0, 1 - dt * 8)
+            panPitch = panPitch * math.max(0, 1 - dt * 8)
+            cam.CFrame = CFrame.new(origin) * CFrame.fromEulerAnglesYXZ(yaw, pitch, 0)
+        else
+            cam.CFrame = blended
+        end
+    end
+end
+
+-- UI helpers
+local function corner(obj, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 7)
+    c.Parent = obj
+end
+
+local function makeButton(parent, text, position, size, color)
+    local b = Instance.new("TextButton")
+    b.Text = text
+    b.Position = position
+    b.Size = size
+    b.BackgroundColor3 = color or BUTTON
+    b.TextColor3 = WHITE
+    b.Font = Enum.Font.GothamSemibold
+    b.TextSize = 12
+    b.BorderSizePixel = 0
+    b.AutoButtonColor = true
+    b.Parent = parent
+    corner(b, 7)
+    return b
+end
+
+local function makeLabel(parent, text, position, size)
+    local l = Instance.new("TextLabel")
+    l.BackgroundTransparency = 1
+    l.Text = text
+    l.Position = position
+    l.Size = size
+    l.TextColor3 = WHITE
+    l.Font = Enum.Font.Gotham
+    l.TextSize = 11
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.Parent = parent
+    return l
+end
+
+local function makePage(name)
+    local page = Instance.new("Frame")
+    page.Name = name
+    page.BackgroundTransparency = 1
+    page.Position = UDim2.fromOffset(10, 83)
+    page.Size = UDim2.new(1, -20, 1, -93)
+    page.Visible = false
+    page.Parent = panel
+    return page
+end
+
+local function setToggle(button, label, value)
+    button.Text = label .. ": " .. (value and "ON" or "OFF")
+    button.BackgroundColor3 = value and GREEN or BUTTON
+end
+
+local function refresh()
+    if not panel then return end
+    local aimButton = panel:FindFirstChild("AimToggle", true)
+    local espButton = panel:FindFirstChild("ESPToggle", true)
+    local teamButton = panel:FindFirstChild("TeamToggle", true)
+    local npcButton = panel:FindFirstChild("NPCToggle", true)
+    local wallButton = panel:FindFirstChild("WallToggle", true)
+    local nameButton = panel:FindFirstChild("NameToggle", true)
+    local distButton = panel:FindFirstChild("DistanceToggle", true)
+    if aimButton then setToggle(aimButton, "AIM", CFG.Aim) end
+    if espButton then setToggle(espButton, "ESP", CFG.ESP) end
+    if teamButton then setToggle(teamButton, "Team check", CFG.TeamCheck) end
+    if npcButton then setToggle(npcButton, "NPC scan", CFG.NPCScan) end
+    if wallButton then setToggle(wallButton, "Through walls", CFG.ThroughWalls) end
+    if nameButton then setToggle(nameButton, "Names", CFG.ShowNames) end
+    if distButton then setToggle(distButton, "Distance", CFG.ShowDistance) end
+    local cameraButton = panel:FindFirstChild("CameraMode", true)
+    if cameraButton then cameraButton.Text = "Camera: " .. string.upper(CFG.CameraMode) end
+end
+
+local function addRowButton(page, name, text, y, callback)
+    local b = makeButton(page, text, UDim2.fromOffset(0, y), UDim2.new(1, 0, 0, 30), BUTTON)
+    b.Name = name
+    connect(b.Activated, callback)
+    return b
+end
+
+local function addPair(page, leftText, rightText, y, leftCallback, rightCallback)
+    local left = makeButton(page, leftText, UDim2.fromOffset(0, y), UDim2.new(0.49, -3, 0, 30), BUTTON)
+    local right = makeButton(page, rightText, UDim2.new(0.51, 3, 0, y), UDim2.new(0.49, -3, 0, 30), BUTTON)
+    connect(left.Activated, leftCallback)
+    connect(right.Activated, rightCallback)
+    return left, right
+end
+
+local function buildUI()
+    local parent = getGuiParent()
+    local old = parent:FindFirstChild("FPS_Client_Red_Menu")
+    if old then old:Destroy() end
+
+    gui = Instance.new("ScreenGui")
+    gui.Name = "FPS_Client_Red_Menu"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = parent
+
+    uiScale = Instance.new("UIScale")
+    uiScale.Scale = 1
+    uiScale.Parent = gui
+
+    local openButton = makeButton(gui, "FPS", UDim2.fromOffset(18, 90), UDim2.fromOffset(62, 36), DARK)
+    openButton.Name = "OpenMenu"
+
+    panel = Instance.new("Frame")
+    panel.Name = "MainPanel"
+    panel.Position = UDim2.fromOffset(18, 135)
+    panel.Size = UDim2.fromOffset(285, 330)
+    panel.BackgroundColor3 = PANEL
+    panel.BorderSizePixel = 0
+    panel.Visible = menuOpen
+    panel.Parent = gui
+    corner(panel, 11)
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(75, 83, 104)
+    stroke.Transparency = 0.35
+    stroke.Parent = panel
+
+    local header = makeButton(panel, "FPS CLIENT  •  RED ESP", UDim2.fromOffset(9, 8), UDim2.new(1, -18, 0, 32), DARK)
+    header.TextSize = 12
+    header.Name = "Header"
+
+    local tabs = Instance.new("Frame")
+    tabs.BackgroundTransparency = 1
+    tabs.Position = UDim2.fromOffset(9, 46)
+    tabs.Size = UDim2.new(1, -18, 0, 29)
+    tabs.Parent = panel
+
+    local aimTab = makeButton(tabs, "AIM", UDim2.fromOffset(0, 0), UDim2.new(1/3, -4, 1, 0), BLUE)
+    local espTab = makeButton(tabs, "ESP", UDim2.new(1/3, 2, 0, 0), UDim2.new(1/3, -4, 1, 0), BUTTON)
+    local settingsTab = makeButton(tabs, "SETTINGS", UDim2.new(2/3, 4, 0, 0), UDim2.new(1/3, -4, 1, 0), BUTTON)
+
+    local aimPage = makePage("AimPage")
+    local espPage = makePage("ESPPage")
+    local settingsPage = makePage("SettingsPage")
+
+    addRowButton(aimPage, "AimToggle", "AIM: OFF", 0, function()
+        CFG.Aim = not CFG.Aim
+        if not CFG.Aim then restoreCamera() end
+        refresh()
+    end)
+    addPair(aimPage, "Part: HEAD", "Part: BODY", 38,
+        function() CFG.TargetPart = "Head" end,
+        function() CFG.TargetPart = "HumanoidRootPart" end)
+    addPair(aimPage, "FOV -", "FOV +", 76,
+        function() CFG.FOV = math.max(30, CFG.FOV - 15) end,
+        function() CFG.FOV = math.min(600, CFG.FOV + 15) end)
+    addPair(aimPage, "Smooth -", "Smooth +", 114,
+        function() CFG.Smooth = math.max(0.03, CFG.Smooth - 0.03) end,
+        function() CFG.Smooth = math.min(1, CFG.Smooth + 0.03) end)
+    addPair(aimPage, "Lead speed -", "Lead speed +", 190,
+        function() CFG.BulletSpeed = math.max(0, CFG.BulletSpeed - 50) end,
+        function() CFG.BulletSpeed = math.min(3000, CFG.BulletSpeed + 50) end)
+    addRowButton(aimPage, "CameraMode", "Camera: FREEPAN", 152, function()
+        local modes = {"Freepan", "Bind", "Hard"}
+        local index = table.find(modes, CFG.CameraMode) or 1
+        CFG.CameraMode = modes[index % #modes + 1]
+        if CFG.CameraMode ~= "Hard" then restoreCamera() end
+        panel:FindFirstChild("CameraMode", true).Text = "Camera: " .. string.upper(CFG.CameraMode)
+    end)
+
+    addRowButton(espPage, "ESPToggle", "ESP: ON", 0, function()
+        CFG.ESP = not CFG.ESP
+        if not CFG.ESP then clearAllVisuals() else scanTargets() end
+        refresh()
+    end)
+    addRowButton(espPage, "WallToggle", "Through walls: ON", 38, function()
+        CFG.ThroughWalls = not CFG.ThroughWalls
+        refresh()
+    end)
+    addRowButton(espPage, "NameToggle", "Names: ON", 76, function()
+        CFG.ShowNames = not CFG.ShowNames
+        refresh()
+    end)
+    addRowButton(espPage, "DistanceToggle", "Distance: ON", 114, function()
+        CFG.ShowDistance = not CFG.ShowDistance
+        refresh()
+    end)
+    addPair(espPage, "Range -", "Range +", 152,
+        function() CFG.MaxDistance = math.max(100, CFG.MaxDistance - 100) end,
+        function() CFG.MaxDistance = math.min(5000, CFG.MaxDistance + 100) end)
+    addPair(espPage, "Opacity -", "Opacity +", 190,
+        function() CFG.ESPTransparency = math.min(0.95, CFG.ESPTransparency + 0.05) end,
+        function() CFG.ESPTransparency = math.max(0.05, CFG.ESPTransparency - 0.05) end)
+
+    addRowButton(settingsPage, "TeamToggle", "Team check: ON", 0, function()
+        CFG.TeamCheck = not CFG.TeamCheck
+        scanTargets()
+        refresh()
+    end)
+    addRowButton(settingsPage, "NPCToggle", "NPC scan: ON", 38, function()
+        CFG.NPCScan = not CFG.NPCScan
+        scanTargets()
+        refresh()
+    end)
+    addPair(settingsPage, "UI smaller", "UI larger", 76,
+        function() uiScale.Scale = math.max(0.75, uiScale.Scale - 0.1) end,
+        function() uiScale.Scale = math.min(1.3, uiScale.Scale + 0.1) end)
+    addRowButton(settingsPage, "Language", "Language: VI / EN", 114, function()
+        CFG.Language = CFG.Language == "VI" and "EN" or "VI"
+        header.Text = CFG.Language == "VI" and "FPS CLIENT  •  RED ESP" or "FPS CLIENT  •  RED ESP"
+    end)
+    addRowButton(settingsPage, "StopAll", "STOP / CLEAN UP", 152, function()
+        CFG.Aim = false
+        CFG.ESP = false
+        stopped = true
+        restoreCamera()
+        clearAllVisuals()
+        if panel then panel.Visible = false end
+        menuOpen = false
+    end)
+
+    local status = makeLabel(panel, "FOV: 180  |  Smooth: 0.24  |  ESP: READY", UDim2.fromOffset(10, 305), UDim2.new(1, -20, 0, 17))
+    status.Name = "Status"
+
+    local function showPage(page, active)
+        aimPage.Visible = page == aimPage
+        espPage.Visible = page == espPage
+        settingsPage.Visible = page == settingsPage
+        aimTab.BackgroundColor3 = page == aimPage and BLUE or BUTTON
+        espTab.BackgroundColor3 = page == espPage and BLUE or BUTTON
+        settingsTab.BackgroundColor3 = page == settingsPage and BLUE or BUTTON
+    end
+    connect(aimTab.Activated, function() showPage(aimPage) end)
+    connect(espTab.Activated, function() showPage(espPage) end)
+    connect(settingsTab.Activated, function() showPage(settingsPage) end)
+    showPage(aimPage)
+
+    connect(openButton.Activated, function()
+        if stopped then
+            stopped = false
+            CFG.ESP = true
+            scanTargets()
+        end
+        menuOpen = not menuOpen
+        panel.Visible = menuOpen
+    end)
+
+    -- Drag menu by header; touch and mouse supported.
+    local dragging, dragInput, dragStart, startPosition
+    connect(header.InputBegan, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPosition = panel.Position
+            dragInput = input
+        end
+    end)
+    connect(UserInputService.InputChanged, function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            panel.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X, startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
+        end
+    end)
+    connect(UserInputService.InputEnded, function(input)
+        if input == dragInput then dragging = false; dragInput = nil end
+    end)
+
+    refresh()
+    return status
+end
+
+local statusLabel
+local ok, err = pcall(function()
+    statusLabel = buildUI()
+end)
+if not ok then
+    warn("[FPS CLIENT] UI error: " .. tostring(err))
+end
+
+scanTargets()
+
+connect(Players.PlayerAdded, function(player)
+    connect(player.CharacterAdded, function()
+        task.wait(0.5)
+        if not stopped then scanTargets() end
+    end)
+end)
+
+connect(Players.PlayerRemoving, function(player)
+    if player.Character then clearVisual(player.Character) end
+end)
+
+connect(RunService.RenderStepped, function(dt)
+    if stopped then return end
+    local now = os.clock()
+    if now - lastScan >= CFG.ScanInterval then
+        lastScan = now
+        scanTargets()
+    end
+    updateVisuals()
+    if CFG.Aim then applyAim(dt) end
+
+    if statusLabel and statusLabel.Parent then
+        statusLabel.Text = string.format("FOV: %d | S: %.2f | Lead: %d", CFG.FOV, CFG.Smooth, CFG.BulletSpeed)
+    end
+end)
+
+-- Mobile free-pan touch: drag on right side of screen while aim is active.
+connect(UserInputService.InputBegan, function(input, processed)
+    if processed or stopped or not CFG.Aim or CFG.CameraMode ~= "Freepan" then return end
+    if input.UserInputType == Enum.UserInputType.Touch then
+        local cam = currentCamera()
+        if cam and input.Position.X > cam.ViewportSize.X * 0.4 then
+            activeTouch = input
+            lastTouchPosition = input.Position
+        end
+    end
+end)
+
+connect(UserInputService.InputChanged, function(input)
+    if activeTouch and input == activeTouch and lastTouchPosition then
+        local delta = input.Position - lastTouchPosition
+        lastTouchPosition = input.Position
+        panYaw = panYaw - math.rad(delta.X * 0.18)
+        panPitch = math.clamp(panPitch - math.rad(delta.Y * 0.16), math.rad(-70), math.rad(70))
+    end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+    if input == activeTouch then
+        activeTouch = nil
+        lastTouchPosition = nil
+    end
+end)
+
+print("[FPS CLIENT] Loaded. Red ESP / Aim / Mobile menu ready.")
+
+-- Cleanup helper for manual use:
+_G.FPS_CLIENT_CLEANUP = function()
+    stopped = true
+    CFG.Aim = false
+    restoreCamera()
+    clearAllVisuals()
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    connections = {}
+    safeDestroy(gui)
+end
