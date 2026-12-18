@@ -1,0 +1,610 @@
+-- aduanhphuabcd_phzz_aimbot_vip_pro_max_snow.lua
+local INVITE_LINK = "https://discord.gg/UjerMMqZ"
+local BIND_NAME = "aduanhphuabcd_phzz_glass_aim"
+local CAM_MODES = { "lockon", "fps", "hard", "bind", "freepan" }
+
+local CONFIG = {
+    target_part = "HumanoidRootPart",
+    fov = 560,
+    aim_max_dist = 420,
+    max_aim_angle_deg = 120,
+    front_weight = 1.15,
+    dist_weight = 0.65,
+    smooth = 1.0,
+    lead_factor = 0.16,
+    predict_horizon = 0.24,
+    projectile_speed = 420,
+    max_dist = 2200,
+    min_aim_dist = 0.25,
+    auto_team_detect = true,
+    force_ffa = false,
+    vis_check = false,
+    face_character = true,
+    sticky_lock = true,
+    sticky_timeout = 0.22,
+    scan_npc = true,
+    npc_folders = {},
+    esp_enabled = true,
+    esp_tracers = true,
+    tracer_thickness = 2.2,
+    tracer_transparency = 0.12,
+    cam_mode = "lockon",
+    show_ad = true,
+    xmas_snow = true,
+    snow_count = 16,
+    glass_blur = false,
+    scan_interval = 0.16,
+    esp_update_interval = 0.016,
+    max_esp_targets = 36,
+    max_highlights = 16,
+    max_tracers = 24
+}
+
+local GLASS = {
+    frost_bg = Color3.fromRGB(16, 30, 34),
+    frost_tint = Color3.fromRGB(150, 200, 215),
+    card_bg = Color3.fromRGB(18, 34, 38),
+    card_stroke = Color3.fromRGB(190, 232, 245),
+    gold_rim = Color3.fromRGB(255, 218, 115),
+    emerald_glass = Color3.fromRGB(26, 136, 86),
+    crimson_glass = Color3.fromRGB(154, 32, 52),
+    pine_glass = Color3.fromRGB(24, 68, 58),
+    ice_glass = Color3.fromRGB(30, 82, 114),
+    text_main = Color3.fromRGB(255, 255, 255),
+    text_soft = Color3.fromRGB(215, 242, 250),
+    glow_gold = Color3.fromRGB(255, 235, 140),
+    glow_cyan = Color3.fromRGB(130, 255, 235),
+    glow_rose = Color3.fromRGB(255, 145, 175)
+}
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+
+local local_player = Players.LocalPlayer
+local current_camera = Workspace.CurrentCamera
+local aim_enabled, stopped, menu_open, bound_render_step = false, false, false, false
+
+local connections, rig_connections, target_list, esp_entries, dead_models, ui_tweens = {}, {}, {}, {}, {}, {}
+local highlight_count, tracer_count, last_scan_time, last_esp_time = 0, 0, 0, 0
+local saved_camera_type, active_gui, glass_blur_effect, locked_rig, locked_until = nil, nil, nil, nil, 0
+local pan_yaw, pan_pitch, active_pan_input, last_touch_pos = 0, 0, nil, nil
+
+local has_drawing = false
+pcall(function()
+    if type(Drawing) == "table" and type(Drawing.new) == "function" then
+        local probe = Drawing.new("Line")
+        if probe then probe.Visible = false; probe:Remove(); has_drawing = true end
+    end
+end)
+
+local function is_finite_number(n) return type(n) == "number" and n == n and n > -math.huge and n < math.huge end
+local function is_finite_vector3(v) return typeof(v) == "Vector3" and is_finite_number(v.X) and is_finite_number(v.Y) and is_finite_number(v.Z) end
+local function refresh_camera() local cam = Workspace.CurrentCamera; if cam then current_camera = cam end; return current_camera end
+local function is_local_character(model) return model ~= nil and local_player ~= nil and model == local_player.Character end
+local function clear_lock() locked_rig, locked_until = nil, 0 end
+
+local function track_tween(obj, info, props)
+    if not obj then return nil end
+    local ok, tw = pcall(function() local t = TweenService:Create(obj, info, props); t:Play(); return t end)
+    if ok and tw then table.insert(ui_tweens, tw); return tw end
+end
+
+local function cancel_all_tweens()
+    for i = #ui_tweens, 1, -1 do
+        local tw = ui_tweens[i]; if tw then pcall(function() tw:Cancel() end) end; ui_tweens[i] = nil
+    end
+end
+
+local function get_gui_parent()
+    local ok_cg, core_gui = pcall(function() return game:GetService("CoreGui") end)
+    if ok_cg and core_gui and pcall(function() local p = Instance.new("Frame"); p.Parent = core_gui; p:Destroy() end) then return core_gui end
+    return local_player and local_player:FindFirstChildOfClass("PlayerGui")
+end
+local function get_esp_parent() return (local_player and local_player:FindFirstChildOfClass("PlayerGui")) or get_gui_parent() end
+
+local function copy_clipboard(text)
+    local fn = (type(setclipboard) == "function" and setclipboard) or (type(toclipboard) == "function" and toclipboard)
+    return fn and pcall(fn, text) or false
+end
+
+local function disconnect_list(list)
+    if not list then return end
+    for i = #list, 1, -1 do local c = list[i]; if c and c.Connected then pcall(function() c:Disconnect() end) end; list[i] = nil end
+end
+
+local function clear_rig_connections(model)
+    if rig_connections[model] then disconnect_list(rig_connections[model]); rig_connections[model] = nil end
+end
+
+local function set_local_autorotate(enabled)
+    local hum = local_player and local_player.Character and local_player.Character:FindFirstChildOfClass("Humanoid")
+    if hum then pcall(function() hum.AutoRotate = enabled end) end
+end
+
+local function set_glass_blur(active)
+    if not CONFIG.glass_blur or stopped then
+        if glass_blur_effect then pcall(function() glass_blur_effect.Size = 0 end) end
+        return
+    end
+    if not glass_blur_effect then
+        pcall(function()
+            local old = Lighting:FindFirstChild("aduanhphuabcd_GlassBlur"); if old then old:Destroy() end
+            local bl = Instance.new("BlurEffect"); bl.Name = "aduanhphuabcd_GlassBlur"; bl.Size = 0; bl.Parent = Lighting
+            glass_blur_effect = bl
+        end)
+    end
+    if glass_blur_effect then track_tween(glass_blur_effect, TweenInfo.new(0.2, Enum.EasingStyle.Quad), { Size = active and 3 or 0 }) end
+end
+
+local function restore_camera()
+    bound_render_step = false; pcall(function() RunService:UnbindFromRenderStep(BIND_NAME) end); clear_lock()
+    local cam = refresh_camera()
+    if cam and saved_camera_type then pcall(function() cam.CameraType = saved_camera_type end); saved_camera_type = nil end
+end
+
+local function remove_esp_entry(model)
+    clear_rig_connections(model)
+    local e = esp_entries[model]; if not e then return end
+    if e.billboard then pcall(function() e.billboard:Destroy() end) end
+    if e.highlight then pcall(function() e.highlight:Destroy() end); highlight_count = math.max(0, highlight_count - 1) end
+    if e.tracer then pcall(function() e.tracer:Remove() end); tracer_count = math.max(0, tracer_count - 1) end
+    esp_entries[model] = nil
+end
+
+local function clear_all_esp()
+    for m in pairs(esp_entries) do remove_esp_entry(m) end
+    for m in pairs(rig_connections) do clear_rig_connections(m) end
+    highlight_count, tracer_count = 0, 0
+end
+
+local function mark_model_dead(model)
+    if not model then return end; dead_models[model] = true
+    if locked_rig and locked_rig.model == model then clear_lock() end; remove_esp_entry(model)
+end
+
+local function has_dead_marker(model)
+    if dead_models[model] then return true end
+    if model:GetAttribute("Dead") == true or model:GetAttribute("IsDead") == true or model:GetAttribute("Downed") == true then return true end
+    local f = model:FindFirstChild("Dead", true) or model:FindFirstChild("IsDead", true)
+    return f and f:IsA("BoolValue") and f.Value or false
+end
+
+local function is_rig_alive(rig)
+    local m, h, aim, root = rig and rig.model, rig and rig.humanoid, rig and rig.aim, rig and rig.root
+    if not m or not m.Parent or is_local_character(m) or has_dead_marker(m) then return false end
+    if not aim or not aim.Parent or not aim:IsDescendantOf(m) then return false end
+    if root and (not root.Parent or not root:IsDescendantOf(m)) then return false end
+    if h then
+        if not h.Parent or h.Health <= 0.5 then return false end
+        local ok, st = pcall(function() return h:GetState() end)
+        if ok and (st == Enum.HumanoidStateType.Dead or st == Enum.HumanoidStateType.Physics) then
+            local hrp = m:FindFirstChild("HumanoidRootPart")
+            if not hrp or (not hrp:FindFirstChildWhichAttachment("RootRigAttachment") and not m:FindFirstChild("Torso")) then return false end
+        end
+    end
+    return true
+end
+
+local function resolve_rig_parts(model)
+    if not model or not model.Parent or is_local_character(model) or has_dead_marker(model) then return nil end
+    local h = model:FindFirstChildOfClass("Humanoid")
+    if h and h.Health <= 0.5 then mark_model_dead(model); return nil end
+    local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso") or model.PrimaryPart
+    local head = model:FindFirstChild("Head"); if not root and not head then return nil end
+    local anchor = (root and root:IsA("BasePart")) and root or head
+    local head_part = (head and head:IsA("BasePart")) and head or nil
+    local aim = model:FindFirstChild(CONFIG.target_part) or anchor or head_part; if not aim or not aim:IsA("BasePart") then return nil end
+    local rh, oy = 5.2, 0.25
+    if h and h.RigType == Enum.HumanoidRigType.R6 then rh, oy = 5.0, 0.2
+    elseif head_part then
+        rh = math.clamp(math.abs((head_part.Position.Y + head_part.Size.Y * 0.5) - (anchor.Position.Y - anchor.Size.Y * 2.2)), 4.2, 7.2)
+        oy = (head_part.Position.Y - anchor.Position.Y) * 0.35
+    end
+    local rig = { model = model, humanoid = h, root = anchor, head = head_part, aim = aim, rig_height = rh, offset_y = oy }
+    if not is_rig_alive(rig) then return nil end
+    if h and not rig_connections[model] then
+        rig_connections[model] = { h.Died:Connect(function() mark_model_dead(model) end), model.AncestryChanged:Connect(function(_, p) if not p then mark_model_dead(model) end end) }
+    end
+    return rig
+end
+
+local function create_esp_billboard(adornee, color, rig_height, offset_y, model_name)
+    local parent = get_esp_parent(); if not parent or not adornee then return nil end
+    local ok, bb = pcall(function()
+        local g = Instance.new("BillboardGui"); g.Name, g.Adornee, g.AlwaysOnTop, g.ResetOnSpawn = "aduanhphuabcd_ESP_BB", adornee, true, false
+        g.Size, g.StudsOffset, g.MaxDistance, g.Parent = UDim2.new(rig_height * 0.78, 0, rig_height, 0), Vector3.new(0, offset_y, 0), CONFIG.max_dist, parent
+        local box = Instance.new("Frame"); box.Name, box.Size, box.BackgroundColor3, box.BackgroundTransparency, box.BorderSizePixel, box.Parent = "Box", UDim2.fromScale(1, 1), color, 0.82, 0, g
+        local stroke = Instance.new("UIStroke"); stroke.Name, stroke.Color, stroke.Thickness, stroke.Parent = "Border", color, 2.2, box
+        local label = Instance.new("TextLabel"); label.Name, label.Size, label.Position = "Tag", UDim2.new(2.4, 0, 0, 22), UDim2.new(-0.7, 0, 0, -26)
+        label.BackgroundColor3, label.BackgroundTransparency, label.TextColor3, label.TextStrokeTransparency = Color3.fromRGB(16, 28, 32), 0.15, GLASS.text_main, 0
+        label.Font, label.TextSize, label.Text, label.Parent = Enum.Font.GothamBlack, 12, model_name .. " [0m]", g
+        Instance.new("UICorner", label).CornerRadius = UDim.new(0, 6); return g
+    end)
+    return ok and bb or nil
+end
+
+local function attach_highlight(model, color)
+    if highlight_count >= CONFIG.max_highlights then return nil end
+    local ok, hl = pcall(function()
+        local h = Instance.new("Highlight"); h.Name, h.DepthMode, h.OutlineColor, h.FillTransparency, h.Adornee, h.Parent = "aduanhphuabcd_HL", Enum.HighlightDepthMode.AlwaysOnTop, GLASS.gold_rim, 0.52, model, get_esp_parent() or model
+        return h
+    end)
+    if ok and hl then highlight_count += 1; return hl end
+end
+
+local function create_tracer_line(color)
+    if not has_drawing or tracer_count >= CONFIG.max_tracers then return nil end
+    local ok, line = pcall(function()
+        local d = Drawing.new("Line"); d.Thickness, d.Transparency, d.Color, d.Visible = CONFIG.tracer_thickness, CONFIG.tracer_transparency, color, false; return d
+    end)
+    if ok and line then tracer_count += 1; return line end
+end
+
+local function ensure_esp(model, rig, is_enemy, allow_hl, allow_tracer)
+    if not CONFIG.esp_enabled or stopped or is_local_character(model) or not is_rig_alive(rig) then remove_esp_entry(model); return end
+    local color = is_enemy and Color3.fromRGB(255, 74, 104) or Color3.fromRGB(72, 238, 174)
+    local e = esp_entries[model]
+    if not e then e = { rig = rig, billboard = create_esp_billboard(rig.root, color, rig.rig_height, rig.offset_y, model.Name), highlight = allow_hl and attach_highlight(model, color) or nil, tracer = (allow_tracer and has_drawing) and create_tracer_line(color) or nil }; esp_entries[model] = e
+    else
+        e.rig = rig
+        if not allow_hl and e.highlight then pcall(function() e.highlight:Destroy() end); e.highlight = nil; highlight_count = math.max(0, highlight_count - 1)
+        elseif allow_hl and not e.highlight then e.highlight = attach_highlight(model, color) end
+        if (not allow_tracer or not has_drawing) and e.tracer then pcall(function() e.tracer:Remove() end); e.tracer = nil; tracer_count = math.max(0, tracer_count - 1)
+        elseif allow_tracer and has_drawing and not e.tracer then e.tracer = create_tracer_line(color) end
+    end
+    if e.billboard then pcall(function() e.billboard.Adornee, e.billboard.Size, e.billboard.StudsOffset, e.billboard.MaxDistance = rig.root, UDim2.new(rig.rig_height * 0.78, 0, rig.rig_height, 0), Vector3.new(0, rig.offset_y, 0), CONFIG.max_dist; local box = e.billboard:FindFirstChild("Box"); if box then box.BackgroundColor3 = color; local st = box:FindFirstChild("Border"); if st then st.Color = color end end end) end
+    if e.highlight then pcall(function() e.highlight.FillColor = color end) end
+    if e.tracer then pcall(function() e.tracer.Color, e.tracer.Thickness, e.tracer.Transparency = color, CONFIG.tracer_thickness, CONFIG.tracer_transparency end) end
+end
+
+local function is_enemy_player(player)
+    if player == local_player then return false end
+    if CONFIG.force_ffa or not CONFIG.auto_team_detect then return true end
+    return (local_player.Team and player.Team) and (local_player.Team ~= player.Team) or true
+end
+
+local function scan_targets()
+    table.clear(target_list)
+    local cam = refresh_camera(); local cam_pos = cam and cam.CFrame.Position
+    local candidates, seen = {}, {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        local model = player.Character
+        if player ~= local_player and model and model.Parent and not is_local_character(model) and not seen[model] then
+            local rig = resolve_rig_parts(model)
+            if rig then seen[model] = true; local enemy = is_enemy_player(player); table.insert(candidates, { model = model, rig = rig, enemy = enemy, dist = (cam_pos and is_finite_vector3(cam_pos)) and (rig.root.Position - cam_pos).Magnitude or 0 }); if enemy then table.insert(target_list, rig) end end
+        end
+    end
+    if CONFIG.scan_npc then
+        local containers = { Workspace }; for _, f in ipairs(CONFIG.npc_folders) do if typeof(f) == "Instance" and f.Parent then table.insert(containers, f) end end
+        for _, c in ipairs(containers) do for _, obj in ipairs(c:GetChildren()) do
+            if obj:IsA("Model") and not is_local_character(obj) and not seen[obj] and not Players:GetPlayerFromCharacter(obj) then
+                local rig = resolve_rig_parts(obj); if rig then seen[obj] = true; table.insert(candidates, { model = obj, rig = rig, enemy = true, dist = (cam_pos and is_finite_vector3(cam_pos)) and (rig.root.Position - cam_pos).Magnitude or 0 }); table.insert(target_list, rig) end
+            end
+        end end
+    end
+    table.sort(candidates, function(a, b) return a.dist < b.dist end)
+    local active = {}
+    for i, item in ipairs(candidates) do if i <= CONFIG.max_esp_targets and item.dist <= CONFIG.max_dist then active[item.model] = true; ensure_esp(item.model, item.rig, item.enemy, i <= CONFIG.max_highlights, i <= CONFIG.max_tracers) end end
+    for model in pairs(esp_entries) do if is_local_character(model) or not active[model] then remove_esp_entry(model) end end
+end
+
+local function update_esp()
+    local cam = refresh_camera(); if not cam then return end
+    local cam_pos, vp = cam.CFrame.Position, cam.ViewportSize; if not is_finite_vector3(cam_pos) or vp.X <= 2 or vp.Y <= 2 then return end
+    local origin = Vector2.new(vp.X * 0.5, vp.Y)
+    for model, e in pairs(esp_entries) do
+        local rig, root = e.rig, e.rig and e.rig.root
+        local ok = not stopped and CONFIG.esp_enabled and model.Parent and root and root.Parent and not is_local_character(model) and is_rig_alive(rig)
+        local dist = ok and (root.Position - cam_pos).Magnitude or math.huge
+        local in_range = ok and is_finite_number(dist) and dist <= CONFIG.max_dist
+        if e.billboard then pcall(function() e.billboard.Enabled = in_range end) end
+        if e.highlight then pcall(function() e.highlight.Enabled = in_range end) end
+        if e.tracer then
+            local show = in_range and CONFIG.esp_tracers and has_drawing
+            if show then
+                local sp, vis = cam:WorldToViewportPoint(root.Position)
+                if is_finite_vector3(sp) and sp.Z > 0.05 then
+                    local tx, ty = sp.X, sp.Y
+                    if not vis then local cx, cy = vp.X * 0.5, vp.Y * 0.5; local s = math.max(math.abs(tx - cx) / (vp.X * 0.49), math.abs(ty - cy) / (vp.Y * 0.49), 1); tx, ty = cx + (tx - cx) / s, cy + (ty - cy) / s end
+                    pcall(function() e.tracer.From, e.tracer.To, e.tracer.Visible = origin, Vector2.new(tx, ty), true end)
+                else show = false end
+            end
+            if not show then pcall(function() e.tracer.Visible = false end) end
+        end
+        if in_range and e.billboard then local lbl = e.billboard:FindFirstChild("Tag"); if lbl then local t = string.format("%s [%dm]", model.Name, math.floor(dist)); if lbl.Text ~= t then lbl.Text = t end end end
+    end
+end
+
+local function is_visible_target(part, model, cam)
+    if not CONFIG.vis_check or not cam then return true end
+    local origin, params = cam.CFrame.Position, RaycastParams.new(); params.FilterType = Enum.RaycastFilterType.Exclude
+    local filter = { model }; if local_player.Character then table.insert(filter, local_player.Character) end; params.FilterDescendantsInstances = filter
+    return Workspace:Raycast(origin, part.Position - origin, params) == nil
+end
+
+local function score_rig(rig, cam)
+    local pos = rig.aim.Position; if not is_finite_vector3(pos) then return nil end
+    local ch = local_player and local_player.Character; local hrp = ch and (ch:FindFirstChild("HumanoidRootPart") or ch.PrimaryPart)
+    local po, pl = (hrp and hrp:IsA("BasePart") and is_finite_vector3(hrp.Position)) and hrp.Position or cam.CFrame.Position, (hrp and hrp:IsA("BasePart")) and hrp.CFrame.LookVector or cam.CFrame.LookVector
+    local dp = pos - po; local dist = dp.Magnitude; if dist < CONFIG.min_aim_dist or dist > CONFIG.aim_max_dist then return nil end
+    local ref = (CONFIG.cam_mode == "lockon") and pl or cam.CFrame.LookVector
+    local dot = math.clamp(ref:Dot(dp.Unit), -1, 1); if dot <= 0 then return nil end
+    local ang = math.deg(math.acos(dot)); if ang > CONFIG.max_aim_angle_deg then return nil end
+    local sp, vis = cam:WorldToViewportPoint(pos)
+    local fd = (vis and sp.Z > 0.05) and (Vector2.new(sp.X, sp.Y) - Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5)).Magnitude or (CONFIG.fov * 0.9)
+    if CONFIG.cam_mode ~= "lockon" and (not vis or sp.Z <= 0.05 or fd > CONFIG.fov) then return nil end
+    return (ang / math.max(1, CONFIG.max_aim_angle_deg) * 0.65 + fd / math.max(1, CONFIG.fov) * 0.35) * CONFIG.front_weight + (dist / math.max(1, CONFIG.aim_max_dist)) * CONFIG.dist_weight
+end
+
+local function pick_target(now)
+    local cam = refresh_camera(); if not cam or not is_finite_vector3(cam.CFrame.Position) then return nil end
+    if locked_rig and not is_rig_alive(locked_rig) then clear_lock() end
+    if CONFIG.sticky_lock and locked_rig and now <= locked_until then
+        if score_rig(locked_rig, cam) and is_visible_target(locked_rig.aim, locked_rig.model, cam) then return locked_rig end; clear_lock()
+    end
+    local pool = #target_list > 0 and target_list or {}
+    if #pool == 0 then for _, p in ipairs(Players:GetPlayers()) do local m = p.Character; if p ~= local_player and m and not is_local_character(m) and is_enemy_player(p) then local r = resolve_rig_parts(m); if r then table.insert(pool, r) end end end end
+    local best, bs, seen = nil, math.huge, {}
+    for _, rig in ipairs(pool) do local pt = rig and rig.aim; if is_rig_alive(rig) and not seen[pt] then seen[pt] = true; local s = score_rig(rig, cam); if s and s < bs and is_visible_target(pt, rig.model, cam) then best, bs = rig, s end end end
+    if best and CONFIG.sticky_lock then locked_rig, locked_until = best, now + CONFIG.sticky_timeout end
+    return best
+end
+
+local function apply_aim(dt)
+    if stopped or not aim_enabled then return end; local cam = refresh_camera(); if not cam then return end
+    pcall(function()
+        local rig = pick_target(os.clock()); if not rig then return end
+        local origin, pos = cam.CFrame.Position, rig.aim.Position; if not is_finite_vector3(origin) or not is_finite_vector3(pos) then return end
+        local vel = Vector3.zero; pcall(function() local v = rig.aim.AssemblyLinearVelocity; if not is_finite_vector3(v) or v.Magnitude < 1 then v = rig.root and rig.root.AssemblyLinearVelocity end; if is_finite_vector3(v) and v.Magnitude < 3000 then vel = v end end)
+        local aim_pos = pos + vel * (math.clamp((pos - origin).Magnitude / math.max(1, CONFIG.projectile_speed), 0, CONFIG.predict_horizon) * CONFIG.lead_factor)
+        if CONFIG.face_character then
+            local ch = local_player and local_player.Character; local hrp = ch and (ch:FindFirstChild("HumanoidRootPart") or ch.PrimaryPart)
+            if hrp and hrp:IsA("BasePart") then
+                local fg = Vector3.new(aim_pos.X, hrp.Position.Y, aim_pos.Z)
+                if (fg - hrp.Position).Magnitude >= 0.1 then set_local_autorotate(false); local gcf = CFrame.lookAt(hrp.Position, fg); local a = math.clamp(CONFIG.smooth, 0.35, 1.0); hrp.CFrame = a >= 0.99 and gcf or hrp.CFrame:Lerp(gcf, a) end
+            end
+        end
+        local delta = aim_pos - origin; if not is_finite_vector3(delta) or delta.Magnitude < CONFIG.min_aim_dist then return end
+        local goal = CFrame.lookAt(origin, origin + delta.Unit)
+        if CONFIG.cam_mode == "hard" then
+            if not saved_camera_type then saved_camera_type = cam.CameraType end; pan_yaw, pan_pitch = 0, 0; cam.CameraType, cam.CFrame = Enum.CameraType.Scriptable, goal
+        else
+            if saved_camera_type then cam.CameraType, saved_camera_type = saved_camera_type, nil end
+            if CONFIG.cam_mode == "bind" then cam.CFrame = goal
+            elseif CONFIG.cam_mode == "fps" then local a = math.clamp(CONFIG.smooth, 0.65, 1.0); cam.CFrame = a >= 0.99 and goal or cam.CFrame:Lerp(goal, a)
+            elseif CONFIG.cam_mode == "lockon" then cam.CFrame = cam.CFrame:Lerp(goal, math.clamp(CONFIG.smooth, 0.35, 0.85))
+            else local _, y, p = cam.CFrame:Lerp(goal, math.clamp(CONFIG.smooth, 0.5, 1.0)):ToEulerAnglesYXZ(); local sdt = math.clamp(dt or 0.016, 0, 0.1); y += pan_yaw * 0.25; p = math.clamp(p + pan_pitch * 0.25, math.rad(-80), math.rad(80)); pan_yaw *= math.max(0, 1 - sdt * 16); pan_pitch *= math.max(0, 1 - sdt * 16); cam.CFrame = CFrame.new(origin) * CFrame.fromEulerAnglesYXZ(y, p, 0) end
+        end
+    end)
+end
+
+local function sync_camera_bind()
+    bound_render_step = false; pcall(function() RunService:UnbindFromRenderStep(BIND_NAME) end)
+    if not stopped and aim_enabled then
+        local prio = (Enum.RenderPriority.Last and Enum.RenderPriority.Last.Value) or (Enum.RenderPriority.Camera.Value + 3)
+        bound_render_step = pcall(function() RunService:BindToRenderStep(BIND_NAME, prio, function(dt) apply_aim(dt) end) end)
+    else restore_camera() end
+end
+
+local function attach_drag(handle, target)
+    handle.Active, target.Active = true, true; local active_input, last_pos, moved = nil, nil, false
+    table.insert(connections, handle.InputBegan:Connect(function(input) if not active_input and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType.MouseButton1) then active_input, last_pos, moved = input, input.Position, false end end))
+    table.insert(connections, UserInputService.InputChanged:Connect(function(input) if active_input and input == active_input and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType.MouseMovement) then local d = input.Position - last_pos; if d.Magnitude > 5 then moved = true end; last_pos = input.Position; target.Position = UDim2.new(target.Position.X.Scale, target.Position.X.Offset + d.X, target.Position.Y.Scale, target.Position.Y.Offset + d.Y) end end))
+    table.insert(connections, UserInputService.InputEnded:Connect(function(input) if input == active_input then active_input, last_pos = nil, nil end end))
+    return function() return moved end
+end
+
+local function make_glass_stroke(parent, color, thickness, transparency)
+    local st = Instance.new("UIStroke"); st.Color, st.Thickness, st.Transparency, st.ApplyStrokeMode, st.Parent = color or GLASS.card_stroke, thickness or 1.2, transparency or 0.2, Enum.ApplyStrokeMode.Border, parent; return st
+end
+
+local function make_glass_card(parent, pos, size, zindex)
+    local card = Instance.new("Frame"); card.Position, card.Size, card.BackgroundColor3, card.BackgroundTransparency, card.BorderSizePixel, card.ZIndex, card.Parent = pos, size, GLASS.card_bg, 0.34, 0, zindex or 4, parent
+    Instance.new("UICorner", card).CornerRadius = UDim.new(0, 10); make_glass_stroke(card, GLASS.card_stroke, 1.0, 0.45); return card
+end
+
+local function make_glass_button(parent, text, pos, size, bg_color, rim_color, zindex)
+    local btn = Instance.new("TextButton"); btn.Text, btn.Position, btn.Size, btn.BackgroundColor3, btn.BackgroundTransparency = text, pos, size, bg_color, 0.14
+    btn.TextColor3, btn.TextStrokeColor3, btn.TextStrokeTransparency, btn.Font, btn.TextSize, btn.BorderSizePixel, btn.AutoButtonColor, btn.ZIndex, btn.Parent =
+        GLASS.text_main, Color3.fromRGB(0, 0, 0), 0.1, Enum.Font.GothamBold, 11, 0, false, zindex or 5, parent
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+    local st = make_glass_stroke(btn, rim_color or GLASS.card_stroke, 1.2, 0.25)
+    local sc = Instance.new("UIScale"); sc.Scale, sc.Parent = 1, btn
+    table.insert(connections, btn.MouseButton1Down:Connect(function() track_tween(sc, TweenInfo.new(0.07, Enum.EasingStyle.Quad), { Scale = 0.94 }) end))
+    table.insert(connections, btn.MouseButton1Up:Connect(function() track_tween(sc, TweenInfo.new(0.14, Enum.EasingStyle.Back), { Scale = 1.0 }) end))
+    table.insert(connections, btn.MouseLeave:Connect(function() track_tween(sc, TweenInfo.new(0.12, Enum.EasingStyle.Quad), { Scale = 1.0 }) end))
+    return btn, st
+end
+
+local function build_real_snowflakes(panel)
+    if not CONFIG.xmas_snow then return end
+    local fx = Instance.new("Frame")
+    fx.Name = "RealSnowBG"
+    fx.Size = UDim2.fromScale(1, 1)
+    fx.BackgroundTransparency = 1
+    fx.ClipsDescendants = true
+    fx.ZIndex = 2 -- nam duoi card/button (ZIndex >= 4) de khong che chu nut bam
+    fx.Parent = panel
+
+    local glyphs = { "❄", "❅", "✦", "✻" }
+    local count = math.clamp(CONFIG.snow_count or 16, 6, 28)
+    for i = 1, count do
+        local flake = Instance.new("TextLabel")
+        flake.Name = "Flake"
+        flake.Text = glyphs[(i % #glyphs) + 1]
+        flake.BackgroundTransparency = 1
+        flake.TextColor3 = (i % 3 == 0) and GLASS.glow_gold or GLASS.text_main
+        flake.TextStrokeColor3 = (i % 3 == 0) and Color3.fromRGB(255, 175, 50) or Color3.fromRGB(95, 215, 255)
+        flake.TextStrokeTransparency = 0.35
+        flake.TextTransparency = 0.15
+        flake.Font = Enum.Font.GothamBold
+        flake.TextSize = (i % 4 == 0) and 17 or ((i % 2 == 0) and 13 or 10)
+        flake.ZIndex = 2
+        flake.Parent = fx
+
+        task.spawn(function()
+            task.wait((i % 7) * 0.25)
+            while not stopped and active_gui and flake.Parent do
+                local x0 = ((i * 0.067) % 0.88) + 0.06
+                local drift = ((i % 2 == 0) and 1 or -1) * 0.045
+                local dur = 2.6 + (i % 5) * 0.55
+                flake.Position = UDim2.fromScale(x0, -0.10)
+                flake.Rotation = (i * 25) % 360
+                track_tween(flake, TweenInfo.new(dur, Enum.EasingStyle.Linear), {
+                    Position = UDim2.fromScale(math.clamp(x0 + drift, 0.02, 0.96), 1.08),
+                    Rotation = flake.Rotation + ((i % 2 == 0) and 180 or -180),
+                    TextTransparency = (i % 3 == 0) and 0.05 or 0.42
+                })
+                task.wait(dur + 0.04)
+            end
+        end)
+    end
+end
+
+local function shutdown_script()
+    aim_enabled, stopped, menu_open = false, true, false; set_local_autorotate(true); cancel_all_tweens(); restore_camera(); clear_all_esp(); disconnect_list(connections)
+    if glass_blur_effect then pcall(function() glass_blur_effect:Destroy() end); glass_blur_effect = nil end
+    if active_gui then pcall(function() active_gui:Destroy() end); active_gui = nil end
+end
+
+task.spawn(function()
+    local parent = get_gui_parent(); if not parent then return end
+    local old = parent:FindFirstChild("aduanhphuabcd_Phzz"); if old then old:Destroy() end
+    local gui = Instance.new("ScreenGui"); gui.Name, gui.ResetOnSpawn, gui.IgnoreGuiInset, gui.Parent = "aduanhphuabcd_Phzz", false, true, parent; active_gui = gui
+
+    local toggle_btn, toggle_stroke = make_glass_button(gui, "❄ Phzz", UDim2.fromOffset(18, 84), UDim2.fromOffset(78, 40), GLASS.crimson_glass, GLASS.gold_rim, 10); toggle_btn.TextSize = 13
+
+    local panel = Instance.new("Frame"); panel.Name, panel.Size, panel.Position, panel.BackgroundColor3, panel.BackgroundTransparency, panel.Visible, panel.ClipsDescendants, panel.BorderSizePixel, panel.ZIndex, panel.Parent =
+        "AimbotVipProMax", UDim2.fromOffset(274, 312), UDim2.fromOffset(18, 132), GLASS.frost_bg, 0.24, false, true, 0, 3, gui
+    Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 15)
+    local panel_stroke = make_glass_stroke(panel, GLASS.gold_rim, 1.8, 0.12)
+    local rim_grad = Instance.new("UIGradient"); rim_grad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, GLASS.text_main), ColorSequenceKeypoint.new(0.5, GLASS.gold_rim), ColorSequenceKeypoint.new(1, Color3.fromRGB(135, 255, 206)) }); rim_grad.Parent = panel_stroke
+
+    local panel_scale = Instance.new("UIScale"); panel_scale.Scale, panel_scale.Parent = 0.85, panel
+
+    local header = Instance.new("Frame"); header.Size, header.BackgroundColor3, header.BackgroundTransparency, header.BorderSizePixel, header.ZIndex, header.Parent = UDim2.new(1, 0, 0, 40), Color3.fromRGB(48, 18, 28), 0.26, 0, 4, panel
+    local title_lbl = Instance.new("TextLabel"); title_lbl.Size, title_lbl.Position, title_lbl.BackgroundTransparency, title_lbl.TextXAlignment, title_lbl.Text, title_lbl.TextColor3, title_lbl.TextStrokeColor3, title_lbl.TextStrokeTransparency, title_lbl.Font, title_lbl.TextSize, title_lbl.ZIndex, title_lbl.Parent =
+        UDim2.new(0.70, -10, 1, 0), UDim2.fromOffset(10, 0), 1, Enum.TextXAlignment.Left, "AIMBOT VIP PRO MAX", GLASS.glow_gold, Color3.fromRGB(255, 165, 45), 0.05, Enum.Font.GothamBlack, 12, 5, header
+    local badge_pill = Instance.new("TextLabel"); badge_pill.Size, badge_pill.Position, badge_pill.BackgroundColor3, badge_pill.BackgroundTransparency, badge_pill.Text, badge_pill.TextColor3, badge_pill.TextStrokeTransparency, badge_pill.Font, badge_pill.TextSize, badge_pill.ZIndex, badge_pill.Parent =
+        UDim2.fromOffset(70, 22), UDim2.new(1, -80, 0.5, -11), GLASS.crimson_glass, 0.08, "IDLE", GLASS.text_main, 0, Enum.Font.GothamBold, 10, 5, header
+    Instance.new("UICorner", badge_pill).CornerRadius = UDim.new(1, 0)
+    local badge_stroke = make_glass_stroke(badge_pill, GLASS.gold_rim, 1.0, 0.2)
+
+    local combat_card = make_glass_card(panel, UDim2.fromOffset(10, 48), UDim2.new(1, -20, 0, 108), 4)
+    local combat_lbl = Instance.new("TextLabel"); combat_lbl.Size, combat_lbl.Position, combat_lbl.BackgroundTransparency, combat_lbl.TextXAlignment, combat_lbl.Text, combat_lbl.TextColor3, combat_lbl.TextStrokeColor3, combat_lbl.TextStrokeTransparency, combat_lbl.Font, combat_lbl.TextSize, combat_lbl.ZIndex, combat_lbl.Parent =
+        UDim2.new(1, -12, 0, 16), UDim2.fromOffset(8, 4), 1, Enum.TextXAlignment.Left, "⚔ COMBAT", GLASS.text_soft, Color3.fromRGB(60, 210, 255), 0.25, Enum.Font.GothamBold, 10, 5, combat_card
+    local aim_btn, aim_stroke = make_glass_button(combat_card, "AIM: TAT", UDim2.fromOffset(8, 22), UDim2.new(1, -16, 0, 34), GLASS.crimson_glass, GLASS.gold_rim, 5)
+    local mode_btn = make_glass_button(combat_card, "Cam: LOCKON", UDim2.fromOffset(8, 62), UDim2.new(0.56, -11, 0, 34), GLASS.pine_glass, GLASS.card_stroke, 5)
+    local part_btn = make_glass_button(combat_card, "Part: HRP", UDim2.new(0.56, 3, 0, 62), UDim2.new(0.22, -5, 0, 34), GLASS.ice_glass, GLASS.card_stroke, 5)
+    local face_btn = make_glass_button(combat_card, "Face: ON", UDim2.new(0.78, 2, 0, 62), UDim2.new(0.22, -10, 0, 34), GLASS.emerald_glass, GLASS.card_stroke, 5)
+
+    local vision_card = make_glass_card(panel, UDim2.fromOffset(10, 162), UDim2.new(1, -20, 0, 74), 4)
+    local vision_lbl = Instance.new("TextLabel"); vision_lbl.Size, vision_lbl.Position, vision_lbl.BackgroundTransparency, vision_lbl.TextXAlignment, vision_lbl.Text, vision_lbl.TextColor3, vision_lbl.TextStrokeColor3, vision_lbl.TextStrokeTransparency, vision_lbl.Font, vision_lbl.TextSize, vision_lbl.ZIndex, vision_lbl.Parent =
+        UDim2.new(1, -12, 0, 16), UDim2.fromOffset(8, 4), 1, Enum.TextXAlignment.Left, "❄ VISION & SQUAD", GLASS.text_soft, Color3.fromRGB(60, 210, 255), 0.25, Enum.Font.GothamBold, 10, 5, vision_card
+    local esp_btn = make_glass_button(vision_card, "ESP: ON", UDim2.fromOffset(8, 24), UDim2.new(0.32, -8, 0, 36), GLASS.ice_glass, GLASS.card_stroke, 5)
+    local line_btn = make_glass_button(vision_card, "Line: ON", UDim2.new(0.32, 2, 0, 24), UDim2.new(0.32, -8, 0, 36), GLASS.pine_glass, GLASS.card_stroke, 5)
+    local team_btn = make_glass_button(vision_card, "Team: AUTO", UDim2.new(0.64, 0, 0, 24), UDim2.new(0.36, -8, 0, 36), GLASS.crimson_glass, GLASS.gold_rim, 5)
+
+    local ad_row = Instance.new("Frame"); ad_row.Size, ad_row.Position, ad_row.BackgroundTransparency, ad_row.Visible, ad_row.ZIndex, ad_row.Parent = UDim2.new(1, -20, 0, 32), UDim2.fromOffset(10, 242), 1, CONFIG.show_ad, 4, panel
+    local join_btn = make_glass_button(ad_row, "🙂 pls join discord", UDim2.fromOffset(0, 0), UDim2.new(1, -38, 1, 0), GLASS.crimson_glass, GLASS.gold_rim, 5)
+    local close_ad_btn = make_glass_button(ad_row, "X", UDim2.new(1, -32, 0, 0), UDim2.fromOffset(32, 32), GLASS.frost_bg, GLASS.card_stroke, 5)
+
+    local footer_bar = Instance.new("Frame"); footer_bar.Size, footer_bar.Position, footer_bar.BackgroundTransparency, footer_bar.ZIndex, footer_bar.Parent = UDim2.new(1, -20, 0, 24), UDim2.fromOffset(10, 278), 1, 4, panel
+    local status_lbl = Instance.new("TextLabel"); status_lbl.Size, status_lbl.BackgroundTransparency, status_lbl.TextXAlignment, status_lbl.TextColor3, status_lbl.TextStrokeColor3, status_lbl.TextStrokeTransparency, status_lbl.Font, status_lbl.TextSize, status_lbl.ZIndex, status_lbl.Parent =
+        UDim2.new(1, -76, 1, 0), 1, Enum.TextXAlignment.Left, GLASS.text_soft, Color3.fromRGB(0, 0, 0), 0.1, Enum.Font.GothamBold, 10, 5, footer_bar
+    local stop_btn = make_glass_button(footer_bar, "Dung", UDim2.new(1, -68, 0, 0), UDim2.fromOffset(68, 24), GLASS.crimson_glass, Color3.fromRGB(255, 165, 178), 5)
+
+    build_real_snowflakes(panel)
+
+    local function set_panel_open(open)
+        menu_open = open; if stopped then panel.Visible = false; set_glass_blur(false); return end; set_glass_blur(open)
+        if open then panel.Visible, panel_scale.Scale = true, 0.85; track_tween(panel_scale, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1.0 })
+        else track_tween(panel_scale, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Scale = 0.88 }); task.delay(0.14, function() if not menu_open and panel then panel.Visible = false end end) end
+    end
+
+    local function refresh_ui()
+        aim_btn.Text, aim_btn.BackgroundColor3 = aim_enabled and "AIM: BAT" or "AIM: TAT", aim_enabled and GLASS.emerald_glass or GLASS.crimson_glass
+        aim_stroke.Color = aim_enabled and Color3.fromRGB(165, 255, 212) or GLASS.gold_rim
+        badge_pill.Text, badge_pill.BackgroundColor3 = aim_enabled and (locked_rig and "LOCKED" or "ACTIVE") or "IDLE", aim_enabled and GLASS.emerald_glass or GLASS.crimson_glass
+        badge_stroke.Color = aim_enabled and Color3.fromRGB(165, 255, 212) or GLASS.gold_rim
+        part_btn.Text = "Part: " .. (CONFIG.target_part == "HumanoidRootPart" and "HRP" or CONFIG.target_part)
+        esp_btn.Text, mode_btn.Text = "ESP: " .. (CONFIG.esp_enabled and "ON" or "OFF"), "Cam: " .. string.upper(CONFIG.cam_mode)
+        line_btn.Text = has_drawing and ("Line: " .. (CONFIG.esp_tracers and "ON" or "OFF")) or "Line: N/A"
+        face_btn.Text = "Face: " .. (CONFIG.face_character and "ON" or "OFF")
+        team_btn.Text = CONFIG.force_ffa and "Team: FFA" or (CONFIG.auto_team_detect and "Team: AUTO" or "Team: ALL")
+        ad_row.Visible = CONFIG.show_ad; footer_bar.Position = UDim2.fromOffset(10, CONFIG.show_ad and 278 or 242); panel.Size = UDim2.fromOffset(274, CONFIG.show_ad and 308 or 272)
+        status_lbl.Text = string.format("TGT:%d  HL:%d  LN:%d", #target_list, highlight_count, tracer_count)
+    end
+
+    -- Viền xoay + TAT CA chu deu nhap nhay & phat sang (giu do tuong phan o nut quan trong)
+    local all_text = {
+        { lbl = title_lbl, hi = GLASS.glow_gold, lo = GLASS.glow_cyan, stroke_hi = 0.02, stroke_lo = 0.42 },
+        { lbl = badge_pill, hi = GLASS.text_main, lo = GLASS.glow_gold, stroke_hi = 0.0, stroke_lo = 0.35 },
+        { lbl = combat_lbl, hi = GLASS.glow_cyan, lo = GLASS.text_soft, stroke_hi = 0.08, stroke_lo = 0.50 },
+        { lbl = vision_lbl, hi = GLASS.glow_cyan, lo = GLASS.text_soft, stroke_hi = 0.08, stroke_lo = 0.50 },
+        { lbl = aim_btn, hi = GLASS.text_main, lo = GLASS.glow_gold, stroke_hi = 0.0, stroke_lo = 0.36 },
+        { lbl = mode_btn, hi = GLASS.glow_gold, lo = GLASS.text_main, stroke_hi = 0.05, stroke_lo = 0.45 },
+        { lbl = part_btn, hi = GLASS.glow_cyan, lo = GLASS.text_main, stroke_hi = 0.05, stroke_lo = 0.45 },
+        { lbl = face_btn, hi = GLASS.glow_cyan, lo = GLASS.text_main, stroke_hi = 0.05, stroke_lo = 0.45 },
+        { lbl = esp_btn, hi = GLASS.glow_cyan, lo = GLASS.text_main, stroke_hi = 0.05, stroke_lo = 0.45 },
+        { lbl = line_btn, hi = GLASS.glow_gold, lo = GLASS.text_main, stroke_hi = 0.05, stroke_lo = 0.45 },
+        { lbl = team_btn, hi = GLASS.glow_rose, lo = GLASS.text_main, stroke_hi = 0.05, stroke_lo = 0.45 },
+        { lbl = join_btn, hi = GLASS.glow_gold, lo = GLASS.glow_rose, stroke_hi = 0.0, stroke_lo = 0.35 },
+        { lbl = close_ad_btn, hi = GLASS.glow_rose, lo = GLASS.text_main, stroke_hi = 0.05, stroke_lo = 0.45 },
+        { lbl = status_lbl, hi = GLASS.glow_cyan, lo = GLASS.text_soft, stroke_hi = 0.04, stroke_lo = 0.38 },
+        { lbl = stop_btn, hi = GLASS.text_main, lo = GLASS.glow_rose, stroke_hi = 0.0, stroke_lo = 0.35 },
+        { lbl = toggle_btn, hi = GLASS.glow_gold, lo = GLASS.glow_cyan, stroke_hi = 0.0, stroke_lo = 0.35 }
+    }
+    task.spawn(function()
+        local rot, phase = 0, false
+        while not stopped and active_gui and rim_grad.Parent do
+            rot = (rot + 16) % 360
+            rim_grad.Rotation = rot
+            phase = not phase
+            track_tween(toggle_stroke, TweenInfo.new(0.55, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+                Color = phase and GLASS.glow_gold or GLASS.glow_cyan
+            })
+            for _, item in ipairs(all_text) do
+                if item.lbl and item.lbl.Parent then
+                    track_tween(item.lbl, TweenInfo.new(0.52, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+                        TextColor3 = phase and item.hi or item.lo,
+                        TextStrokeTransparency = phase and item.stroke_hi or item.stroke_lo
+                    })
+                end
+            end
+            task.wait(0.55)
+        end
+    end)
+
+    local was_moved = attach_drag(toggle_btn, toggle_btn); attach_drag(panel, panel)
+    table.insert(connections, join_btn.MouseButton1Click:Connect(function() local ok = copy_clipboard(INVITE_LINK); join_btn.Text = ok and "🙂 Copied discord!" or INVITE_LINK; task.delay(1.4, function() if join_btn and join_btn.Parent then join_btn.Text = "🙂 pls join discord" end end) end))
+    table.insert(connections, close_ad_btn.MouseButton1Click:Connect(function() CONFIG.show_ad = false; refresh_ui() end))
+    table.insert(connections, toggle_btn.MouseButton1Click:Connect(function() if was_moved() then return end; set_panel_open(not menu_open); refresh_ui() end))
+    table.insert(connections, aim_btn.MouseButton1Click:Connect(function() aim_enabled = not aim_enabled; pan_yaw, pan_pitch = 0, 0; clear_lock(); if not aim_enabled then set_local_autorotate(true) end; sync_camera_bind(); refresh_ui() end))
+    table.insert(connections, part_btn.MouseButton1Click:Connect(function() CONFIG.target_part = CONFIG.target_part == "HumanoidRootPart" and "Head" or "HumanoidRootPart"; scan_targets(); refresh_ui() end))
+    table.insert(connections, esp_btn.MouseButton1Click:Connect(function() CONFIG.esp_enabled = not CONFIG.esp_enabled; scan_targets(); refresh_ui() end))
+    table.insert(connections, mode_btn.MouseButton1Click:Connect(function() local idx = table.find(CAM_MODES, CONFIG.cam_mode) or 1; CONFIG.cam_mode = CAM_MODES[(idx % #CAM_MODES) + 1]; sync_camera_bind(); refresh_ui() end))
+    table.insert(connections, line_btn.MouseButton1Click:Connect(function() if has_drawing then CONFIG.esp_tracers = not CONFIG.esp_tracers; refresh_ui() end end))
+    table.insert(connections, face_btn.MouseButton1Click:Connect(function() CONFIG.face_character = not CONFIG.face_character; if not CONFIG.face_character then set_local_autorotate(true) end; refresh_ui() end))
+    table.insert(connections, team_btn.MouseButton1Click:Connect(function() if CONFIG.auto_team_detect and not CONFIG.force_ffa then CONFIG.force_ffa = true elseif CONFIG.force_ffa then CONFIG.auto_team_detect, CONFIG.force_ffa = false, false else CONFIG.auto_team_detect, CONFIG.force_ffa = true, false end; clear_lock(); scan_targets(); refresh_ui() end))
+    table.insert(connections, stop_btn.MouseButton1Click:Connect(shutdown_script))
+
+    table.insert(connections, Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function() refresh_camera(); if aim_enabled and not stopped then sync_camera_bind() end end))
+    table.insert(connections, local_player.CharacterRemoving:Connect(function(char) remove_esp_entry(char); dead_models[char] = true; clear_lock() end))
+    table.insert(connections, local_player.CharacterAdded:Connect(function(char) remove_esp_entry(char); task.wait(0.25); refresh_camera(); clear_lock(); if not stopped then scan_targets() end end))
+    table.insert(connections, UserInputService.InputBegan:Connect(function(input, gp) if gp or stopped or CONFIG.cam_mode == "hard" then return end; local cam = refresh_camera(); local th = (cam and cam.ViewportSize.X * 0.35) or 240; if input.UserInputType == Enum.UserInputType.Touch and input.Position.X > th and not active_pan_input then active_pan_input, last_touch_pos = input, input.Position end end))
+    table.insert(connections, UserInputService.InputChanged:Connect(function(input) if active_pan_input and input == active_pan_input and input.UserInputType == Enum.UserInputType.Touch and last_touch_pos then local d = input.Position - last_touch_pos; last_touch_pos = input.Position; pan_yaw -= math.rad(d.X * 0.25); pan_pitch = math.clamp(pan_pitch - math.rad(d.Y * 0.22), math.rad(-80), math.rad(80)) end end))
+    table.insert(connections, UserInputService.InputEnded:Connect(function(input) if input == active_pan_input then active_pan_input, last_touch_pos = nil, nil end end))
+
+    scan_targets(); refresh_ui()
+    table.insert(connections, RunService.RenderStepped:Connect(function(dt)
+        if stopped then return end; local now = os.clock()
+        if (now - last_scan_time) >= CONFIG.scan_interval then last_scan_time = now; scan_targets(); refresh_ui() end
+        if (now - last_esp_time) >= CONFIG.esp_update_interval then last_esp_time = now; update_esp() end
+        if aim_enabled and not bound_render_step then apply_aim(dt) end
+    end))
+end)
