@@ -1,0 +1,557 @@
+local INVITE_LINK = "https://discord.gg/UjerMMqZ"
+local CONFIG = {
+    target_part = "Head",
+    fov = 360,
+    smooth = 1.0,
+    lead_factor = 0.22,
+    predict_horizon = 0.32,
+    max_dist = 2000,
+    min_aim_dist = 0.25,
+    team_check = true,
+    vis_check = false,
+    scan_npc = true,
+    npc_folders = {},
+    esp_enabled = true,
+    esp_tracers = true,
+    cam_mode = "hard", -- "hard" | "bind" | "freepan"
+    show_ad = true,
+    scan_interval = 0.45,
+    esp_update_interval = 0.016,
+    max_highlights = 24
+}
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local local_player = Players.LocalPlayer
+local current_camera = Workspace.CurrentCamera
+local aim_enabled = false
+local stopped = false
+local menu_open = false
+
+local connections = {}
+local target_list = {}
+local esp_entries = {}
+local highlight_count = 0
+local last_scan_time = 0
+local last_esp_time = 0
+local saved_camera_type = nil
+local active_gui = nil
+
+local pan_yaw = 0
+local pan_pitch = 0
+local active_pan_input = nil
+local last_touch_pos = nil
+
+local BIND_NAME = "aduanhphuabcd_phzz_hard_aim"
+local has_drawing = (type(Drawing) == "table" and type(Drawing.new) == "function")
+
+local function is_finite_number(n)
+    return type(n) == "number" and n == n and n > -math.huge and n < math.huge
+end
+
+local function is_finite_vector3(v)
+    return typeof(v) == "Vector3"
+        and is_finite_number(v.X)
+        and is_finite_number(v.Y)
+        and is_finite_number(v.Z)
+end
+
+local function refresh_camera()
+    local cam = Workspace.CurrentCamera
+    if cam then current_camera = cam end
+    return current_camera
+end
+
+local function get_gui_parent()
+    local ok_cg, core_gui = pcall(function() return game:GetService("CoreGui") end)
+    if ok_cg and core_gui then
+        local ok_test = pcall(function()
+            local probe = Instance.new("Frame")
+            probe.Parent = core_gui
+            probe:Destroy()
+        end)
+        if ok_test then return core_gui end
+    end
+    return local_player and local_player:FindFirstChildOfClass("PlayerGui")
+end
+
+local function get_esp_parent()
+    return (local_player and local_player:FindFirstChildOfClass("PlayerGui")) or get_gui_parent()
+end
+
+local function copy_clipboard(text)
+    local fn = (type(setclipboard) == "function" and setclipboard) or (type(toclipboard) == "function" and toclipboard)
+    return fn and pcall(fn, text) or false
+end
+
+local function disconnect_all()
+    for i = #connections, 1, -1 do
+        local conn = connections[i]
+        if conn and conn.Connected then
+            pcall(function() conn:Disconnect() end)
+        end
+        connections[i] = nil
+    end
+end
+
+local function unbind_camera()
+    pcall(function() RunService:UnbindFromRenderStep(BIND_NAME) end)
+end
+
+local function restore_camera()
+    unbind_camera()
+    local cam = refresh_camera()
+    if cam and saved_camera_type then
+        pcall(function() cam.CameraType = saved_camera_type end)
+        saved_camera_type = nil
+    end
+end
+
+local function compute_rig_metrics(model, humanoid, root, head)
+    local rig_height = 5.2
+    local offset_y = 0.25
+    if humanoid.RigType == Enum.HumanoidRigType.R6 then
+        rig_height = 5.0
+        offset_y = 0.2
+    elseif root and head then
+        local delta_y = math.abs((head.Position.Y + head.Size.Y * 0.5) - (root.Position.Y - root.Size.Y * 2.2))
+        rig_height = math.clamp(delta_y, 4.2, 7.2)
+        offset_y = (head.Position.Y - root.Position.Y) * 0.35
+    end
+    return rig_height, offset_y
+end
+
+local function create_tracer_line(color)
+    if not has_drawing then return nil end
+    local ok, line = pcall(function()
+        local l = Drawing.new("Line")
+        l.Thickness = 2.0
+        l.Transparency = 0.92
+        l.Color = color
+        l.Visible = false
+        return l
+    end)
+    return ok and line or nil
+end
+
+local function create_esp_billboard(adornee, color, rig_height, offset_y, model_name)
+    local parent = get_esp_parent()
+    if not parent or not adornee then return nil end
+    local ok, bb = pcall(function()
+        local g = Instance.new("BillboardGui")
+        g.Name = "aduanhphuabcd_ESP_BB"
+        g.Adornee = adornee
+        g.AlwaysOnTop = true
+        g.ResetOnSpawn = false
+        g.Size = UDim2.new(rig_height * 0.78, 0, rig_height, 0)
+        g.StudsOffset = Vector3.new(0, offset_y, 0)
+        g.MaxDistance = CONFIG.max_dist
+        g.Parent = parent
+
+        local box = Instance.new("Frame")
+        box.Name = "Box"
+        box.Size = UDim2.new(1, 0, 1, 0)
+        box.BackgroundColor3 = color
+        box.BackgroundTransparency = 0.78
+        box.BorderSizePixel = 0
+        box.Parent = g
+
+        local stroke = Instance.new("UIStroke")
+        stroke.Name = "Border"
+        stroke.Color = color
+        stroke.Thickness = 2.6
+        stroke.Transparency = 0.0
+        stroke.Parent = box
+
+        local label = Instance.new("TextLabel")
+        label.Name = "Tag"
+        label.Size = UDim2.new(2.4, 0, 0, 22)
+        label.Position = UDim2.new(-0.7, 0, 0, -26)
+        label.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
+        label.BackgroundTransparency = 0.35
+        label.TextColor3 = Color3.fromRGB(255, 255, 255)
+        label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+        label.TextStrokeTransparency = 0.0
+        label.Font = Enum.Font.GothamBlack
+        label.TextSize = 12
+        label.Text = model_name .. " [0m]"
+        label.Parent = g
+        Instance.new("UICorner", label).CornerRadius = UDim.new(0, 4)
+
+        return g
+    end)
+    return ok and bb or nil
+end
+
+local function attach_highlight(model, color)
+    if highlight_count >= CONFIG.max_highlights then return nil end
+    local targets = { model, get_esp_parent() }
+    for _, parent in ipairs(targets) do
+        if parent then
+            local ok, hl = pcall(function()
+                local h = Instance.new("Highlight")
+                h.Name = "aduanhphuabcd_HL"
+                h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                h.FillColor = color
+                h.OutlineColor = Color3.fromRGB(255, 250, 140)
+                h.FillTransparency = 0.45
+                h.OutlineTransparency = 0.0
+                h.Adornee = model
+                h.Parent = parent
+                return h
+            end)
+            if ok and hl then
+                highlight_count = highlight_count + 1
+                return hl
+            end
+        end
+    end
+    return nil
+end
+
+local function set_esp_visible(entry, visible)
+    if entry.billboard and entry.billboard.Enabled ~= visible then
+        pcall(function() entry.billboard.Enabled = visible end)
+    end
+    if entry.highlight and entry.highlight.Enabled ~= visible then
+        pcall(function() entry.highlight.Enabled = visible end)
+    end
+    if entry.tracer then
+        pcall(function() entry.tracer.Visible = visible and CONFIG.esp_tracers end)
+    end
+end
+
+local function remove_esp_entry(model)
+    local entry = esp_entries[model]
+    if not entry then return end
+    if entry.billboard then pcall(function() entry.billboard:Destroy() end) end
+    if entry.highlight then
+        pcall(function() entry.highlight:Destroy() end)
+        highlight_count = math.max(0, highlight_count - 1)
+    end
+    if entry.tracer then
+        pcall(function() entry.tracer:Remove() end)
+    end
+    esp_entries[model] = nil
+end
+
+local function clear_all_esp()
+    for model in pairs(esp_entries) do
+        remove_esp_entry(model)
+    end
+    highlight_count = 0
+end
+
+local function resolve_rig_parts(model)
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return nil end
+    local root = model:FindFirstChild("HumanoidRootPart")
+        or model:FindFirstChild("UpperTorso")
+        or model:FindFirstChild("Torso")
+    local head = model:FindFirstChild("Head")
+    if not root and not head then return nil end
+    local aim = model:FindFirstChild(CONFIG.target_part) or head or root
+    if not aim or not aim:IsA("BasePart") then return nil end
+
+    local anchor = (root and root:IsA("BasePart")) and root or head
+    local head_part = (head and head:IsA("BasePart")) and head or nil
+    local rig_height, offset_y = compute_rig_metrics(model, humanoid, anchor, head_part)
+    return {
+        model = model,
+        humanoid = humanoid,
+        root = anchor,
+        head = head_part,
+        aim = aim,
+        rig_height = rig_height,
+        offset_y = offset_y
+    }
+end
+
+local function apply_esp_style(entry, color, rig_height, offset_y)
+    if entry.highlight then
+        pcall(function() entry.highlight.FillColor = color end)
+    end
+    if entry.tracer then
+        pcall(function() entry.tracer.Color = color end)
+    end
+    if entry.billboard then
+        pcall(function()
+            entry.billboard.Size = UDim2.new(rig_height * 0.78, 0, rig_height, 0)
+            entry.billboard.StudsOffset = Vector3.new(0, offset_y, 0)
+            local box = entry.billboard:FindFirstChild("Box")
+            if box and box:IsA("Frame") then
+                box.BackgroundColor3 = color
+                local stroke = box:FindFirstChild("Border")
+                if stroke and stroke:IsA("UIStroke") then stroke.Color = color end
+            end
+        end)
+    end
+end
+
+local function ensure_esp(model, rig, is_enemy)
+    if not CONFIG.esp_enabled or stopped then
+        remove_esp_entry(model)
+        return
+    end
+    local color = is_enemy and Color3.fromRGB(255, 45, 85) or Color3.fromRGB(45, 255, 155)
+    local entry = esp_entries[model]
+    if not entry then
+        entry = {
+            rig = rig,
+            billboard = create_esp_billboard(rig.root, color, rig.rig_height, rig.offset_y, model.Name),
+            highlight = attach_highlight(model, color),
+            tracer = create_tracer_line(color),
+            last_color = color
+        }
+        esp_entries[model] = entry
+    else
+        entry.rig = rig
+        if entry.billboard and entry.billboard.Adornee ~= rig.root then
+            pcall(function() entry.billboard.Adornee = rig.root end)
+        end
+        if not entry.tracer and has_drawing then
+            entry.tracer = create_tracer_line(color)
+        end
+        if entry.last_color ~= color then
+            entry.last_color = color
+        end
+        apply_esp_style(entry, color, rig.rig_height, rig.offset_y)
+    end
+end
+
+local function is_enemy_player(player)
+    if player == local_player then return false end
+    if not CONFIG.team_check then return true end
+    if local_player.Team and player.Team then return player.Team ~= local_player.Team end
+    return true
+end
+
+local function collect_npc_containers()
+    local containers = { Workspace }
+    for _, folder in ipairs(CONFIG.npc_folders) do
+        if typeof(folder) == "Instance" and folder.Parent then table.insert(containers, folder) end
+    end
+    return containers
+end
+
+local function scan_targets()
+    table.clear(target_list)
+    local seen, added = {}, {}
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        local model = player.Character
+        if player ~= local_player and model and model.Parent then
+            local rig = resolve_rig_parts(model)
+            if rig then
+                local enemy = is_enemy_player(player)
+                seen[model] = true
+                ensure_esp(model, rig, enemy)
+                if enemy and not added[model] then
+                    added[model] = true
+                    table.insert(target_list, rig)
+                end
+            end
+        end
+    end
+
+    if CONFIG.scan_npc then
+        for _, container in ipairs(collect_npc_containers()) do
+            for _, obj in ipairs(container:GetChildren()) do
+                if obj:IsA("Model") and obj ~= local_player.Character and not added[obj] and not Players:GetPlayerFromCharacter(obj) then
+                    local rig = resolve_rig_parts(obj)
+                    if rig then
+                        seen[obj] = true
+                        ensure_esp(obj, rig, true)
+                        added[obj] = true
+                        table.insert(target_list, rig)
+                    end
+                end
+            end
+        end
+    end
+
+    for model in pairs(esp_entries) do
+        if not seen[model] then remove_esp_entry(model) end
+    end
+end
+
+local function update_esp()
+    local cam = refresh_camera()
+    if not cam then return end
+    local cam_pos = cam.CFrame.Position
+    if not is_finite_vector3(cam_pos) then return end
+
+    local vp = cam.ViewportSize
+    local tracer_origin = Vector2.new(vp.X * 0.5, vp.Y)
+
+    for model, entry in pairs(esp_entries) do
+        local rig = entry.rig
+        local root = rig and rig.root
+        local humanoid = rig and rig.humanoid
+        if not model.Parent or not CONFIG.esp_enabled or stopped or not root or not root.Parent or not humanoid or humanoid.Health <= 0 then
+            set_esp_visible(entry, false)
+        else
+            local dist = (root.Position - cam_pos).Magnitude
+            local in_range = is_finite_number(dist) and dist <= CONFIG.max_dist
+            set_esp_visible(entry, in_range)
+
+            if in_range then
+                local dist_m = math.floor(dist)
+                if entry.billboard then
+                    local label = entry.billboard:FindFirstChild("Tag")
+                    if label and label:IsA("TextLabel") then
+                        local next_text = string.format("%s [%dm]", model.Name, dist_m)
+                        if label.Text ~= next_text then label.Text = next_text end
+                    end
+                end
+
+                if entry.tracer and CONFIG.esp_tracers then
+                    local sp, vis = cam:WorldToViewportPoint(root.Position)
+                    if vis and sp.Z > 0 and is_finite_vector3(sp) then
+                        entry.tracer.From = tracer_origin
+                        entry.tracer.To = Vector2.new(sp.X, sp.Y)
+                        entry.tracer.Visible = true
+                    else
+                        entry.tracer.Visible = false
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function compute_predicted_pos(rig, origin)
+    local part = rig.aim
+    local pos = part.Position
+    if not is_finite_vector3(pos) then return nil end
+
+    local vel = Vector3.zero
+    pcall(function()
+        local v = part.AssemblyLinearVelocity
+        if not is_finite_vector3(v) or v.Magnitude < 1 then
+            if rig.root and rig.root.Parent then
+                v = rig.root.AssemblyLinearVelocity
+            end
+        end
+        if is_finite_vector3(v) and v.Magnitude < 3000 then
+            vel = v
+        end
+    end)
+
+    local dist = (pos - origin).Magnitude
+    local travel_time = math.clamp(dist / 720, 0, CONFIG.predict_horizon) * CONFIG.lead_factor
+    local predicted = pos + vel * travel_time
+    return is_finite_vector3(predicted) and predicted or pos
+end
+
+local function is_visible_target(part, model)
+    if not CONFIG.vis_check or not current_camera then return true end
+    local origin = current_camera.CFrame.Position
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local filter = { model }
+    if local_player.Character then table.insert(filter, local_player.Character) end
+    params.FilterDescendantsInstances = filter
+    return Workspace:Raycast(origin, part.Position - origin, params) == nil
+end
+
+local function pick_target()
+    local cam = refresh_camera()
+    if not cam then return nil end
+    local origin = cam.CFrame.Position
+    if not is_finite_vector3(origin) then return nil end
+    local center = Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5)
+    local best_rig, best_score = nil, math.huge
+    local seen_parts = {}
+
+    for i = #target_list, 1, -1 do
+        local rig = target_list[i]
+        local part, humanoid, model = rig and rig.aim, rig and rig.humanoid, rig and rig.model
+        if not part or not part.Parent or not humanoid or humanoid.Health <= 0 then
+            table.remove(target_list, i)
+        elseif not seen_parts[part] then
+            seen_parts[part] = true
+            local pos = part.Position
+            if is_finite_vector3(pos) then
+                local dist = (pos - origin).Magnitude
+                if dist >= CONFIG.min_aim_dist and dist <= CONFIG.max_dist then
+                    local sp, vis = cam:WorldToViewportPoint(pos)
+                    if vis and sp.Z > 0 then
+                        local fov_dist = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                        local score = fov_dist + dist * 0.02 + (i - 1) * 1e-4
+                        if fov_dist <= CONFIG.fov and score < best_score and is_visible_target(part, model) then
+                            best_rig, best_score = rig, score
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best_rig
+end
+
+local function apply_aim(dt)
+    if stopped or not aim_enabled then return end
+    local cam = refresh_camera()
+    if not cam then return end
+    pcall(function()
+        local rig = pick_target()
+        if not rig then return end
+        local origin = cam.CFrame.Position
+        if not is_finite_vector3(origin) then return end
+        local aim_pos = compute_predicted_pos(rig, origin)
+        if not aim_pos then return end
+        local delta = aim_pos - origin
+        if not is_finite_vector3(delta) or delta.Magnitude < CONFIG.min_aim_dist then return end
+        local goal = CFrame.lookAt(origin, origin + delta.Unit)
+        if not is_finite_vector3(goal.LookVector) then return end
+
+        if CONFIG.cam_mode == "hard" then
+            if not saved_camera_type then saved_camera_type = cam.CameraType end
+            pan_yaw, pan_pitch = 0, 0
+            cam.CameraType = Enum.CameraType.Scriptable
+            cam.CFrame = goal
+        elseif CONFIG.cam_mode == "bind" then
+            if saved_camera_type then cam.CameraType = saved_camera_type; saved_camera_type = nil end
+            cam.CFrame = goal
+        else
+            if saved_camera_type then cam.CameraType = saved_camera_type; saved_camera_type = nil end
+            local blended = cam.CFrame:Lerp(goal, math.clamp(CONFIG.smooth, 0.5, 1.0))
+            local _, yaw, pitch = blended:ToEulerAnglesYXZ()
+            local safe_dt = math.clamp(dt or 0.016, 0, 0.1)
+            yaw = yaw + pan_yaw * 0.25
+            pitch = math.clamp(pitch + pan_pitch * 0.25, math.rad(-80), math.rad(80))
+            pan_yaw = pan_yaw * math.max(0, 1 - safe_dt * 16)
+            pan_pitch = pan_pitch * math.max(0, 1 - safe_dt * 16)
+            cam.CFrame = CFrame.new(origin) * CFrame.fromEulerAnglesYXZ(yaw, pitch, 0)
+        end
+    end)
+end
+
+local function sync_camera_bind()
+    unbind_camera()
+    if not stopped and aim_enabled then
+        local prio = (Enum.RenderPriority.Last and Enum.RenderPriority.Last.Value) or (Enum.RenderPriority.Camera.Value + 3)
+        pcall(function()
+            RunService:BindToRenderStep(BIND_NAME, prio, function(dt) apply_aim(dt) end)
+        end)
+    else
+        restore_camera()
+    end
+end
+
+local function attach_drag(handle, target)
+    handle.Active = true; target.Active = true
+    local active_input, last_pos, moved = nil, nil, false
+    table.insert(connections, handle.InputBegan:Connect(function(input)
+        if not active_input and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType.MouseButton1) then
+            active_input, last_pos, moved = input, input.Position, false
+        end
+    end))
+    table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+        if active_input and input == active_input and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType.MouseMovement) then
+            local delta = input.Position - last_pos
+        
